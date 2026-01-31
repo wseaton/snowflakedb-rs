@@ -1,7 +1,7 @@
-mod json;
 #[cfg(feature = "arrow")]
 mod arrow;
+mod json;
 
-pub use json::{JsonProtocol, JsonQuery, JsonQueryResult, JsonDescribeResult};
 #[cfg(feature = "arrow")]
-pub use arrow::{ArrowProtocol, ArrowQuery, ArrowQueryResult, ArrowDescribeResult};
+pub use arrow::{ArrowDescribeResult, ArrowProtocol, ArrowQuery, ArrowQueryResult};
+pub use json::{JsonDescribeResult, JsonProtocol, JsonQuery, JsonQueryResult};

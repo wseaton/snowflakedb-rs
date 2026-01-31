@@ -2,18 +2,18 @@ use serde::Deserialize;
 
 // Structs taken from:
 // https://github.com/snowflakedb/gosnowflake/blob/1922ccebdd8ea87aea0e03f53d9ad9246e7c1654/auth.go#L216
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
 #[allow(dead_code)]
 pub(crate) struct AuthResponseSessionInfo {
-    pub database_name: String,
-    pub schema_name: String,
-    pub warehouse_name: String,
-    pub role_name: String,
+    pub database_name: Option<String>,
+    pub schema_name: Option<String>,
+    pub warehouse_name: Option<String>,
+    pub role_name: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
 #[allow(dead_code)]
 pub(crate) struct AuthData {
     #[serde(rename = "validityInSeconds")]
@@ -28,8 +28,8 @@ pub(crate) struct AuthData {
     pub id_token_validity: i64,
     pub id_token: Option<String>,
 
-    pub display_user_name: String,
-    pub server_version: String,
+    pub display_user_name: Option<String>,
+    pub server_version: Option<String>,
     pub first_login: bool,
 
     #[serde(rename = "mfaTokenValidityInSeconds")]
@@ -46,8 +46,8 @@ pub(crate) struct AuthData {
     #[serde(rename = "sessionId")]
     pub session_id: i64,
 
-    pub parameters: Vec<super::NameValueParameter>,
-    pub session_info: AuthResponseSessionInfo,
+    pub parameters: Option<Vec<super::NameValueParameter>>,
+    pub session_info: Option<AuthResponseSessionInfo>,
 
     #[serde(rename = "tokenUrl")]
     pub token_url: Option<String>,

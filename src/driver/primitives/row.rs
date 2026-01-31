@@ -1,9 +1,9 @@
 use std::{fmt::Debug, str::FromStr, sync::Arc};
 
-#[cfg(feature = "chrono")]
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, TimeZone, Utc};
 #[cfg(feature = "decimal")]
 use bigdecimal::BigDecimal;
+#[cfg(feature = "chrono")]
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, TimeZone, Utc};
 
 use crate::{CellValue, SnowflakeError, error, this_errors};
 

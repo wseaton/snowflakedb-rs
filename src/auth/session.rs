@@ -15,7 +15,15 @@ use crate::{
     this_errors,
 };
 
-static LOGIN_REQUEST_PATH: &'static str = "/session/v1/login-request";
+#[cfg(feature = "auth-browser")]
+use crate::http::authenticator::AuthenticatorResponse;
+
+#[cfg(feature = "auth-browser")]
+use crate::auth::strategies::browser_auth;
+
+static LOGIN_REQUEST_PATH: &str = "/session/v1/login-request";
+#[cfg(feature = "auth-browser")]
+static AUTHENTICATOR_REQUEST_PATH: &str = "/session/authenticator-request";
 static TOKEN_REQUEST_PATH: &'static str = "/session/token-request";
 static CLOSE_SESSION_PATH: &'static str = "/session";
 
@@ -140,6 +148,12 @@ impl<C: SnowflakeHttpClient + Clone> Session<C> {
             }
         });
 
+        // Handle external browser auth separately since it requires a two-phase flow
+        #[cfg(feature = "auth-browser")]
+        if matches!(opts_clone.strategy, super::AuthStrategy::ExternalBrowser) {
+            return Self::login_external_browser(conn).await;
+        }
+
         match &opts_clone.strategy {
             super::AuthStrategy::Password(password) => {
                 let obj_map = login_body["data"]
@@ -163,6 +177,11 @@ impl<C: SnowflakeHttpClient + Clone> Session<C> {
                 )?;
 
                 obj_map.insert("TOKEN".to_string(), token.into());
+            }
+            #[cfg(feature = "auth-browser")]
+            super::AuthStrategy::ExternalBrowser => {
+                // handled above, this branch should never be reached
+                unreachable!()
             }
         };
 
@@ -193,6 +212,135 @@ impl<C: SnowflakeHttpClient + Clone> Session<C> {
         match resp {
             LoginResponse::Success(data) => Ok(data.data),
             LoginResponse::Failure(err) => Err(error!(err.message)),
+        }
+    }
+
+    #[cfg(feature = "auth-browser")]
+    async fn login_external_browser(
+        conn: Connection<C>,
+    ) -> Result<http::login::AuthData, SnowflakeError> {
+        let opts_clone = conn.get_opts();
+        let current_os = std::env::consts::OS;
+        let current_os_arch = std::env::consts::ARCH;
+        let os_version = format!("{current_os}-{current_os_arch}");
+
+        // Step 1: Start local listener for callback
+        let (listener, port) = browser_auth::create_local_listener()?;
+
+        // Step 2: Generate proof key
+        let proof_key = browser_auth::generate_proof_key();
+
+        // Step 3: Request SSO URL from Snowflake
+        let auth_request_body = json!({
+            "data": {
+                "CLIENT_APP_ID": "Go",
+                "CLIENT_APP_VERSION": "1.18.1",
+                "SVN_REVISION": "",
+                "ACCOUNT_NAME": opts_clone.account_id.as_str(),
+                "LOGIN_NAME": opts_clone.username.as_str(),
+                "AUTHENTICATOR": "EXTERNALBROWSER",
+                "BROWSER_MODE_REDIRECT_PORT": port.to_string(),
+                "PROOF_KEY": proof_key.as_str(),
+                "CLIENT_ENVIRONMENT": {
+                    "APPLICATION": "snowflakedb-rs",
+                    "OS": current_os,
+                    "OS_VERSION": os_version,
+                },
+            }
+        });
+
+        let params = http::params!(
+            ("databaseName", opts_clone.database),
+            ("warehouse", opts_clone.warehouse),
+            ("schemaName", opts_clone.schema),
+            ("roleName", opts_clone.role),
+        );
+
+        let mut headers = HashMap::new();
+        headers.insert("ACCEPT".to_string(), "application/json".to_string());
+
+        let request = this_errors!(
+            "failed to build authenticator request",
+            http::RequestBuilder::default()
+                .connection(conn.clone())
+                .params(params.clone())
+                .path(AUTHENTICATOR_REQUEST_PATH)
+                .headers(headers.clone())
+                .build()
+        );
+
+        let resp = request
+            .post::<AuthenticatorResponse>(auth_request_body)
+            .await?;
+
+        let (sso_url, server_proof_key) = match resp {
+            AuthenticatorResponse::Success(data) => {
+                let url = data.data.sso_url.ok_or(error!("no SSO URL in response"))?;
+                (url, data.data.proof_key)
+            }
+            AuthenticatorResponse::Failure(err) => {
+                return Err(error!(
+                    "auth request failed: {:?}",
+                    err.message.unwrap_or_else(|| "unknown error".to_string())
+                ));
+            }
+        };
+
+        // Use server's proof_key if returned, otherwise use our generated one
+        let final_proof_key = server_proof_key.unwrap_or(proof_key);
+
+        // Step 4: Open browser to SSO URL
+        eprintln!("Opening browser for SSO authentication...");
+        eprintln!("If browser doesn't open, visit: {}", sso_url);
+        browser_auth::open_browser(&sso_url)?;
+
+        // Step 5: Wait for callback with token (blocking)
+        eprintln!("Waiting for authentication callback on port {}...", port);
+        let token = browser_auth::wait_for_token(listener)?;
+        eprintln!("Authentication callback received!");
+
+        // Step 6: Make final login request with token
+        let login_body = json!({
+            "data": {
+                "CLIENT_APP_ID": "Go",
+                "CLIENT_APP_VERSION": "1.18.1",
+                "SVN_REVISION": "",
+                "ACCOUNT_NAME": opts_clone.account_id.as_str(),
+                "LOGIN_NAME": opts_clone.username.as_str(),
+                "AUTHENTICATOR": "EXTERNALBROWSER",
+                "TOKEN": token.as_str(),
+                "PROOF_KEY": final_proof_key.as_str(),
+                "SESSION_PARAMETERS": {
+                    "CLIENT_VALIDATE_DEFAULT_PARAMETERS": true,
+                },
+                "CLIENT_ENVIRONMENT": {
+                    "APPLICATION": "snowflakedb-rs",
+                    "OS": current_os,
+                    "OS_VERSION": os_version,
+                    "OCSP_MODE": "FAIL_OPEN",
+                    "ISA": current_os_arch,
+                },
+            }
+        });
+
+        let request = this_errors!(
+            "failed to build login request",
+            http::RequestBuilder::default()
+                .connection(conn.clone())
+                .params(params)
+                .path(LOGIN_REQUEST_PATH)
+                .headers(headers)
+                .build()
+        );
+
+        let resp = request.post::<LoginResponse>(login_body).await?;
+
+        match resp {
+            LoginResponse::Success(data) => Ok(data.data),
+            LoginResponse::Failure(err) => Err(error!(
+                "login failed: {:?}",
+                err.message.unwrap_or_else(|| "unknown error".to_string())
+            )),
         }
     }
 

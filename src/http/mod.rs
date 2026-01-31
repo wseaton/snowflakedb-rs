@@ -10,6 +10,8 @@ use serde_json::Value;
 
 use crate::{SnowflakeError, connection::Connection};
 
+#[cfg(feature = "auth-browser")]
+pub(crate) mod authenticator;
 pub mod client;
 pub mod close;
 pub mod login;
