@@ -1,5 +1,6 @@
 use std::{collections::VecDeque, sync::Arc};
 
+use async_lock::{Semaphore, SemaphoreGuardArc};
 use derive_builder::Builder;
 use futures_util::StreamExt;
 
@@ -88,6 +89,7 @@ impl SnowflakeConnectionOpts {
             _protocol: ArrowProtocol::default(),
             conn: connection,
             pool: Arc::new(std::sync::Mutex::new(sessions)),
+            semaphore: Arc::new(Semaphore::new(pool_size)),
         })
     }
 
@@ -114,6 +116,7 @@ impl SnowflakeConnectionOpts {
             _protocol: JsonProtocol::default(),
             conn: connection,
             pool: Arc::new(std::sync::Mutex::new(sessions)),
+            semaphore: Arc::new(Semaphore::new(pool_size)),
         })
     }
 
@@ -141,6 +144,7 @@ impl SnowflakeConnectionOpts {
             _protocol: JsonProtocol::default(),
             conn: connection,
             pool: Arc::new(std::sync::Mutex::new(sessions)),
+            semaphore: Arc::new(Semaphore::new(pool_size)),
         })
     }
 
@@ -168,6 +172,7 @@ impl SnowflakeConnectionOpts {
             _protocol: ArrowProtocol::default(),
             conn: connection,
             pool: Arc::new(std::sync::Mutex::new(sessions)),
+            semaphore: Arc::new(Semaphore::new(pool_size)),
         })
     }
 }
@@ -202,6 +207,9 @@ pub struct SnowflakePool<C: SnowflakeHttpClient + Clone, T: Protocol> {
     // Use a std::sync::Mutex here because I won't be holding this lock over an await
     // and i need to use this in a impl Drop
     pub(crate) pool: Arc<std::sync::Mutex<VecDeque<Session<C>>>>,
+
+    // Semaphore to limit concurrent access and enable waiting when pool is exhausted
+    semaphore: Arc<Semaphore>,
 }
 
 impl<C: SnowflakeHttpClient + Clone, T: Protocol> SnowflakePool<C, T> {
@@ -211,32 +219,32 @@ impl<C: SnowflakeHttpClient + Clone, T: Protocol> SnowflakePool<C, T> {
     }
 
     async fn find_session(&self) -> Result<SnowflakeConnection<C, T>, SnowflakeError> {
-        // Is this generally safe to do??
-        // If the mutex is poisoned i should want to crash the program right?
+        // Acquire a permit first - this will wait if all sessions are in use
+        let permit = self.semaphore.acquire_arc().await;
+
+        // Now we're guaranteed to have a session available
         let session = {
             let mut pool = self.pool.lock().unwrap();
             pool.pop_front()
+                .expect("semaphore permit acquired but no session in pool")
         };
 
-        if let Some(session) = session {
-            let is_session_dirty = session.is_dirty;
-            let session_wrapped = Arc::new(Mutex::new(session));
-            let weak = Arc::downgrade(&session_wrapped);
+        let is_session_dirty = session.is_dirty;
+        let session_wrapped = Arc::new(Mutex::new(session));
+        let weak = Arc::downgrade(&session_wrapped);
 
-            // If a previous connection ran BEGIN, this ensures the next consumer isn't using an existing transaction
-            if is_session_dirty {
-                let q = T::Query::new("ROLLBACK;", weak);
-                q.execute().await?;
-            }
-
-            return Ok(SnowflakeConnection {
-                _protocol: self._protocol.clone(),
-                session: Some(session_wrapped),
-                pool: self.pool.clone(),
-            });
+        // If a previous connection ran BEGIN, this ensures the next consumer isn't using an existing transaction
+        if is_session_dirty {
+            let q = T::Query::new("ROLLBACK;", weak);
+            q.execute().await?;
         }
 
-        Err(error!("no available sessions"))
+        Ok(SnowflakeConnection {
+            _protocol: self._protocol.clone(),
+            session: Some(session_wrapped),
+            pool: self.pool.clone(),
+            _permit: permit,
+        })
     }
 
     pub async fn begin(&self) -> Result<SnowflakeTransaction<C, T>, SnowflakeError> {
@@ -256,6 +264,9 @@ pub struct SnowflakeConnection<C: SnowflakeHttpClient + Clone, T: Protocol> {
     // I use a std::sync::Mutex here because the pool lock is only expected to be held for a very
     // short amount of time. It is not expected to be held over an await point
     pub(crate) pool: Arc<std::sync::Mutex<VecDeque<Session<C>>>>,
+
+    // Permit is held for the lifetime of the connection, released on drop
+    _permit: SemaphoreGuardArc,
 }
 
 impl<'a, C: SnowflakeHttpClient, T: Protocol> Drop for SnowflakeConnection<C, T> {
